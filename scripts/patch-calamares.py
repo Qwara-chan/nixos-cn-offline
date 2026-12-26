@@ -22,15 +22,25 @@ precopy = '''    # Copy the live channel locally, preserving standard initial ch
         ], stderr=subprocess.STDOUT, text=True).strip()
         if not cn_channel.startswith("/nix/store/") or "\\n" in cn_channel:
             return (_("Local channel unavailable"), cn_channel)
-        subprocess.check_output([
-            "pkexec", "nix", "--extra-experimental-features", "nix-command", "copy",
-            "--offline", "--from", "local", "--to", root_mount_point, cn_channel
-        ], stderr=subprocess.STDOUT, text=True)
-        subprocess.check_output([
-            "pkexec", "nix", "--extra-experimental-features", "nix-command", "path-info",
-            "--store", root_mount_point, cn_channel
-        ], stderr=subprocess.STDOUT, text=True)
-        libcalamares.utils.debug("Pinned live channel closure copied locally: " + cn_channel)
+        # A channel source is a local directory, not a downloaded substitute.
+        # Require no store references before registering the exact same NAR as a
+        # content-addressed source in the target. This keeps require-sigs intact.
+        def cn_nix_store(args):
+            return subprocess.check_output(["pkexec", "nix-store"] + args,
+                stderr=subprocess.STDOUT, text=True).strip()
+        cn_nix_store(["--verify-path", cn_channel])
+        cn_refs = cn_nix_store(["--query", "--references", cn_channel])
+        if cn_refs:
+            return (_("Unexpected references in local channel source"), cn_refs)
+        cn_hash = cn_nix_store(["--query", "--hash", cn_channel])
+        cn_target = cn_nix_store(["--store", root_mount_point, "--add-fixed", "--recursive", "sha256", cn_channel])
+        if not cn_target.startswith("/nix/store/") or "\\n" in cn_target:
+            return (_("Invalid local channel target"), cn_target)
+        cn_nix_store(["--store", root_mount_point, "--verify-path", cn_target])
+        if cn_nix_store(["--store", root_mount_point, "--query", "--hash", cn_target]) != cn_hash:
+            return (_("Local channel content hash mismatch"), cn_target)
+        cn_channel = cn_target
+        libcalamares.utils.debug("Verified content-addressed live channel in target: " + cn_channel)
     except subprocess.CalledProcessError as e:
         return (_("Local channel copy failed"), e.output)
 '''
