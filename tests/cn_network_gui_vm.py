@@ -204,10 +204,30 @@ try:
   except Exception as exc:print('Guest diagnostic collection failed:',repr(exc),flush=True)
  # Verify completion, not early slideshow. Require explicit done text.
  assert any(re.search(r'All done|Installation complete|Restart now',x[0],re.I) for x in rows),rows
+ print('Graphical installation completion screen verified; starting a fresh VM without the ISO',flush=True)
  time.sleep(5);vm.stop();vm.start(False)
- rows=vm.wait('installed-boot',r'CN Check|alice|Login|Password|NixOS',420)
- vm.keys('ctrl-alt-f3');rows=vm.wait('installed-tty',r'login:',120);vm.text(username);vm.keys('ret');vm.wait('password',r'Password:',30);vm.text(password);vm.keys('ret');vm.wait('shell',r'alice|cn-test|\$',40)
- cmd='nixos-version && id && test -f /etc/nixos/cn-defaults.nix && systemctl is-active display-manager && systemctl is-enabled nix-gc.timer && nix-instantiate --find-file nixpkgs && grep -q mirrors.tuna /etc/nix/nix.conf && grep -q cache.nixos.org /etc/nix/nix.conf && echo CN_NETWORK_VM_PASSED'
+ # A generic NixOS splash is not proof that getty is ready. Reissue VT switch
+ # only while no login prompt is visible, allowing firmware, bootloader and
+ # graphical startup to finish. Never treat OCR or a timeout as a pass.
+ deadline=time.monotonic()+420;last=None
+ while time.monotonic()<deadline:
+  if vm.p.poll() is not None:raise RuntimeError(f'Installed VM exited {vm.p.returncode}')
+  last=vm.see('installed-tty-before-switch')
+  if any(re.search(r'\blogin\s*:',r[0],re.I) for r in last):break
+  vm.keys('ctrl-alt-f3')
+  try:
+   last=vm.wait('installed-tty',r'\blogin\s*:',20);break
+  except RuntimeError as exc:
+   if 'VM exited' in str(exc):raise
+   print('Waiting for installed getty:',str(exc)[:500],flush=True)
+ else:
+  print('Installed boot serial tail:',CTRL.read_text(errors='replace')[-12000:] if CTRL.exists() else '(empty)',flush=True)
+  raise RuntimeError(f'Installed getty did not become ready: {last!r}')
+ print('Installed disk getty observed; testing normal account and health',flush=True)
+ vm.text(username);vm.keys('ret');vm.wait('password',r'Password:',30);vm.text(password);vm.keys('ret');vm.wait('shell',r'alice@|alice\$|\$',40)
+ # Construct the witness with empty shell expansions so the literal success
+ # token cannot be mistaken for an echoed (possibly wrapped) command.
+ cmd="nixos-version && id && test -f /etc/nixos/cn-defaults.nix && systemctl is-active display-manager && systemctl is-enabled nix-gc.timer && nix-instantiate --find-file nixpkgs && grep -q mirrors.tuna /etc/nix/nix.conf && grep -q cache.nixos.org /etc/nix/nix.conf && echo CN_NETWORK$''_VM_$''PASSED"
  vm.text(cmd);vm.keys('ret');vm.wait('health',r'^CN\s*_\s*NETWORK\s*_\s*VM\s*_\s*PASSED$',180)
  entries=[json.loads(l) for l in (OUT/'mirror-proxy.log').read_text().splitlines() if l.startswith('{')]
  relay_entries=[json.loads(l) for l in RELAY_LOG.read_text().splitlines() if l.startswith('{')]
