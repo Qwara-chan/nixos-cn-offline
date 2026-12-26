@@ -70,7 +70,7 @@ class VM:
   try:self.p.wait(timeout=15)
   except subprocess.TimeoutExpired:self.p.terminate();self.p.wait(timeout=10)
   self.socket.close()
-vm=VM();password='NetworkTest42';username='cncheck'
+vm=VM();password='NetworkTest42';username='testuser'
 try:
  proxy=subprocess.Popen([sys.executable,'-u',str(pathlib.Path(__file__).with_name('mirror_proxy.py'))],stdout=open(OUT/'mirror-proxy.log','w'),stderr=subprocess.STDOUT)
  time.sleep(1);assert proxy.poll() is None
@@ -104,13 +104,23 @@ try:
  rows=vm.wait('locale',r'Region|Zone|Location',120);vm.next(rows)
  rows=vm.wait('keyboard',r'Keyboard|Layout',120);vm.next(rows)
  rows=vm.wait('users',r'What is your name|Full name|Username|What name',120)
- # The Calamares users page uses ordered Qt fields: full name, login, hostname,
- # password and confirmation. Focus first field with Tab, then explicit traversal.
- # Determine the first field geometry from label near the full-name field.
- label=next(r for r in rows if re.search(r'What is your name|Full name|Your name',r[0],re.I));_,xx,yy,ww,hh=label
- vm.click(min(vm.wh[0]-100,max(xx+ww+65,int(vm.wh[0]*.66))),yy+hh//2)
- vm.keys('ctrl-a');vm.text('CN Check');vm.keys('tab');vm.keys('ctrl-a');vm.text(username);vm.keys('tab');vm.keys('ctrl-a');vm.text('cn-test');vm.keys('tab');vm.text(password);vm.keys('tab');vm.text(password)
- rows=vm.wait('users-filled',r'cncheck|cn-test',30);vm.next(rows)
+ # NixOS 26.11 Calamares actual Users screen has no hostname field here.
+ # Anchor each field to the observed label, not Tab order, which includes checkboxes.
+ rows=vm.wait('users-ready',r'Choose a password for the adm',60)
+ def field(pattern,offset_x,value):
+  match=[r for r in rows if re.search(pattern,r[0],re.I)]
+  assert len(match)==1,(pattern,rows)
+  _,x,y,w,h=match[0]
+  vm.click(x+offset_x,y+27);vm.keys('ctrl-a');vm.text(value)
+ field(r'What is your name',70,'CN Check')
+ field(r'What name do you want to use to log in',70,username)
+ field(r'Choose a password to keep your account safe',70,password)
+ field(r'Choose a password to keep your account safe',270,password)
+ field(r'Choose a password for the adm',70,password)
+ field(r'Choose a password for the adm',270,password)
+ rows=vm.wait('users-filled',r'test\s*user',45)
+ assert not any(re.search(r'passwords do not match|password is too short',r[0],re.I) for r in rows),rows
+ vm.next(rows)
  rows=vm.wait('desktop',r'GNOME|Plasma|No desktop',100);vm.click_text(rows,r'\bPlasma\b');vm.next(rows)
  rows=vm.wait('unfree',r'Unfree|Proprietary|Non-free',100);vm.next(rows)
  rows=vm.wait('partition',r'Erase disk|Manual partition',150)
@@ -122,8 +132,8 @@ try:
  # Verify completion, not early slideshow. Require explicit done text.
  assert any(re.search(r'All done|Installation complete|Restart now',x[0],re.I) for x in rows),rows
  time.sleep(5);vm.stop();vm.start(False)
- rows=vm.wait('installed-boot',r'CN Check|cncheck|Login|Password|NixOS',420)
- vm.keys('ctrl-alt-f3');rows=vm.wait('installed-tty',r'login:',120);vm.text(username);vm.keys('ret');vm.wait('password',r'Password:',30);vm.text(password);vm.keys('ret');vm.wait('shell',r'cncheck|cn-test|\$',40)
+ rows=vm.wait('installed-boot',r'CN Check|testuser|Login|Password|NixOS',420)
+ vm.keys('ctrl-alt-f3');rows=vm.wait('installed-tty',r'login:',120);vm.text(username);vm.keys('ret');vm.wait('password',r'Password:',30);vm.text(password);vm.keys('ret');vm.wait('shell',r'testuser|cn-test|\$',40)
  cmd='nixos-version && id && test -f /etc/nixos/cn-defaults.nix && systemctl is-active display-manager && systemctl is-enabled nix-gc.timer && nix-instantiate --find-file nixpkgs && grep -q mirrors.tuna /etc/nix/nix.conf && grep -q cache.nixos.org /etc/nix/nix.conf && echo CN_NETWORK_VM_PASSED'
  vm.text(cmd);vm.keys('ret');vm.wait('health',r'^CN\s*_\s*NETWORK\s*_\s*VM\s*_\s*PASSED$',180)
  entries=[json.loads(l) for l in (OUT/'mirror-proxy.log').read_text().splitlines() if l.startswith('{')]
