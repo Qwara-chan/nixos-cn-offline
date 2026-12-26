@@ -4,7 +4,7 @@ Screenshots and OCR retained, fail closed if an expected wizard screen is absent
 No automatic install hooks are included in the distributed ISO.
 """
 import csv,io,json,os,pathlib,re,shutil,socket,socketserver,select,threading,subprocess,sys,time
-from PIL import Image
+from PIL import Image,ImageOps
 ISO=pathlib.Path(sys.argv[1]).resolve();OUT=pathlib.Path(sys.argv[2]).resolve();OUT.mkdir(parents=True,exist_ok=True)
 DISK=OUT/'disposable-test.qcow2';SOCK=OUT/'qmp.sock';VARS=OUT/'OVMF_VARS.fd';CTRL=OUT/'qemu-serial.log'
 assert ISO.is_file() and ISO.suffix=='.iso' and not DISK.exists()
@@ -60,7 +60,14 @@ class VM:
  def screenshot(self,label):
   ppm=OUT/(label+'.ppm');png=OUT/(label+'.png');self.cmd('screendump',{'filename':str(ppm)});img=Image.open(ppm);self.wh=img.size;img.save(png);ppm.unlink();return png
  def see(self,label):
-  p=self.screenshot(label);r=subprocess.run(['tesseract',str(p),'stdout','--psm','11','tsv'],capture_output=True,text=True,check=True);d=list(csv.DictReader(io.StringIO(r.stdout),delimiter='\t'));rows=[]
+  p=self.screenshot(label);psm='11'
+  # Only the installed-shell health witness uses enlarged black-on-white OCR.
+  # Preserve the original screenshot and exact full-line success criterion.
+  if label.startswith('health'):
+   im=ImageOps.invert(ImageOps.grayscale(Image.open(p).convert('RGB')))
+   im=im.resize((im.width*3,im.height*3),Image.Resampling.NEAREST)
+   p=OUT/(label+'-ocr.png');im.save(p);psm='6'
+  r=subprocess.run(['tesseract',str(p),'stdout','--psm',psm,'tsv'],capture_output=True,text=True,check=True);d=list(csv.DictReader(io.StringIO(r.stdout),delimiter='\t'));rows=[]
   for key in sorted({tuple(x[k] for k in ('block_num','par_num','line_num')) for x in d if x.get('text','').strip()}):
    group=[x for x in d if tuple(x[k] for k in ('block_num','par_num','line_num'))==key and x.get('text','').strip()]
    if not group:continue
