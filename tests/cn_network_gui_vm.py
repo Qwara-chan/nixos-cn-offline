@@ -80,7 +80,7 @@ try:
  # Restrict QEMU to the forwarder: no ordinary Internet egress.
  vm.keys('ctrl-alt-f3')
  rows=vm.wait('live-tty',r'login:|nixos@|nixos\$',120)
- if any('login:' in r[0].lower() for r in rows):vm.text('nixos');vm.keys('ret')
+ if any('login:' in r[0].lower() and 'automatic login' not in r[0].lower() for r in rows) and not any('nixos@' in r[0].lower() for r in rows):vm.text('nixos');vm.keys('ret')
  vm.wait('live-shell',r'nixos@|nixos\$',60)
  proxyurl='http://10.0.2.100:3128'
  vm.text('sudo systemctl set-environment http_proxy='+proxyurl+' https_proxy='+proxyurl+' && sudo systemctl restart nix-daemon && sudo pkill -x calamares');vm.keys('ret')
@@ -89,12 +89,16 @@ try:
  vm.text('curl -fsS --max-time 40 https://mirrors.tuna.tsinghua.edu.cn/nix-channels/store/nix-cache-info || curl -fsS --max-time 40 https://mirrors.ustc.edu.cn/nix-channels/store/nix-cache-info');vm.keys('ret')
  vm.wait('mirror-cache-info',r'StoreDir: /nix/store',100)
  vm.text('curl -fsS --max-time 15 https://cache.nixos.org/nix-cache-info || echo OFFICIAL_BLOCKED');vm.keys('ret')
- vm.wait('official-blocked',r'^OFFICIAL_BLOCKED$',40)
+ vm.wait('official-blocked',r'^OFF\s*ICIAL\s*_\s*BLOCKED$',40)
+ probe_entries=[json.loads(l) for l in (OUT/'mirror-proxy.log').read_text().splitlines() if l.startswith('{')]
+ assert any(x['destination']=='cache.nixos.org:443' and x['result']=='rejected' and x['down']==0 for x in probe_entries), 'Official-cache denial missing from proxy audit'
+ assert any(x['destination'] in ('mirrors.tuna.tsinghua.edu.cn:443','mirrors.ustc.edu.cn:443') and x['result']=='connected' and x['down']>0 for x in probe_entries), 'Domestic cache probe missing from proxy audit'
+ receipt['official_proxy_denial_verified']=True
  receipt['mirror_probe']=True
  vm.keys('ctrl-alt-f1')
- try:vm.wait('gui-return',r'Activities|Welcome|Install NixOS|NixOS Installer|Search',25)
+ try:vm.wait('gui-return',r'Activities|Install NixOS|NixOS Installer|Search|Next',25)
  except RuntimeError:
-  vm.keys('ctrl-alt-f2');vm.wait('gui-return',r'Activities|Welcome|Install NixOS|NixOS Installer|Search',60)
+  vm.keys('ctrl-alt-f2');vm.wait('gui-return',r'Activities|Install NixOS|NixOS Installer|Search|Next',60)
  vm.keys('alt-f2');vm.text('env https_proxy='+proxyurl+' http_proxy='+proxyurl+' calamares');vm.keys('ret')
  rows=vm.wait('welcome',r'Welcome|Welcome to',220);vm.next(rows)
  rows=vm.wait('locale',r'Region|Zone|Location',120);vm.next(rows)
@@ -121,7 +125,7 @@ try:
  rows=vm.wait('installed-boot',r'CN Check|cncheck|Login|Password|NixOS',420)
  vm.keys('ctrl-alt-f3');rows=vm.wait('installed-tty',r'login:',120);vm.text(username);vm.keys('ret');vm.wait('password',r'Password:',30);vm.text(password);vm.keys('ret');vm.wait('shell',r'cncheck|cn-test|\$',40)
  cmd='nixos-version && id && test -f /etc/nixos/cn-defaults.nix && systemctl is-active display-manager && systemctl is-enabled nix-gc.timer && nix-instantiate --find-file nixpkgs && grep -q mirrors.tuna /etc/nix/nix.conf && grep -q cache.nixos.org /etc/nix/nix.conf && echo CN_NETWORK_VM_PASSED'
- vm.text(cmd);vm.keys('ret');vm.wait('health',r'^CN_NETWORK_VM_PASSED$',180)
+ vm.text(cmd);vm.keys('ret');vm.wait('health',r'^CN\s*_\s*NETWORK\s*_\s*VM\s*_\s*PASSED$',180)
  entries=[json.loads(l) for l in (OUT/'mirror-proxy.log').read_text().splitlines() if l.startswith('{')]
  receipt['mirror_transferred_bytes']=sum(x['down'] for x in entries if x['result']=='connected');assert receipt['mirror_transferred_bytes']>1000000, 'No substantial domestic cache downloads observed'
  receipt['result']='passed';receipt['checks']=['restricted mirror-only network, official cache blocked','Calamares graphical partition and explicit confirmation','chosen Plasma desktop','installation complete','reboot from installed disk','normal account login','NixOS version and display manager','Nixpkgs eval and installed cache settings','GC timer','CN config installed']
