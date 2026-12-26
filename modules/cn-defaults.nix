@@ -15,9 +15,6 @@
     min-free = 2147483648;
     max-free = 8589934592;
   };
-  # Use the exact embedded Nixpkgs snapshot for initial offline rebuilds.
-  nix.nixPath = [ "nixpkgs=${pkgs.path}" ];
-  nix.registry.nixpkgs.to = { type = "path"; path = toString pkgs.path; };
   nix.gc = { automatic = true; dates = "weekly"; options = "--delete-older-than 30d"; };
   nix.optimise = { automatic = true; dates = [ "weekly" ]; };
   boot.loader.systemd-boot.configurationLimit = lib.mkDefault 12;

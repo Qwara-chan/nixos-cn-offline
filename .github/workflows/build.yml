@@ -1,4 +1,4 @@
-name: Build and verify NixOS CN Offline
+name: Build and verify NixOS CN Network
 on:
   workflow_dispatch:
   push:
@@ -43,13 +43,13 @@ jobs:
           set -euxo pipefail
           mkdir -p artifacts
           nix --version | tee artifacts/nix-version.txt
-          python3 -m py_compile scripts/patch-calamares.py tests/offline_gui_vm.py
+          python3 -m py_compile scripts/patch-calamares.py tests/cn_network_gui_vm.py tests/mirror_proxy.py
           nix flake lock
           git add flake.lock
           cp flake.lock artifacts/flake.lock
           nix flake metadata --json > artifacts/flake-metadata.json
           nix eval --raw .#nixosConfigurations.installer.config.system.build.isoImage.drvPath | tee artifacts/iso-drv.txt
-          nix eval --raw .#nixosConfigurations.sampleGnome.config.system.nixos.version | tee artifacts/nixos-version.txt
+          nix eval --raw .#nixosConfigurations.installer.config.system.nixos.version | tee artifacts/nixos-version.txt
           df -h | tee artifacts/disk-before-build.txt
       - name: Build graphical ISO with original stable binary cache
         run: |
@@ -65,20 +65,20 @@ jobs:
       - name: Install QEMU and OCR tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf tesseract-ocr python3-pil
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf tesseract-ocr python3-pil netcat-openbsd
           sudo apt-get clean
           ls -l /dev/kvm || true
           sudo chmod a+rw /dev/kvm || true
-      - name: Real fully disconnected graphical install and boot acceptance
+      - name: Real restricted-network graphical install and boot acceptance
         run: |
           set -euxo pipefail
           iso=$(cat artifacts/iso-path.txt)
           test -s "$iso"
-          /usr/bin/python3 -u tests/offline_gui_vm.py "$iso" artifacts/vm 2>&1 | tee artifacts/vm-test.log
+          /usr/bin/python3 -u tests/cn_network_gui_vm.py "$iso" artifacts/vm 2>&1 | tee artifacts/vm-test.log
           python3 - <<'PY'
           import json
           r=json.load(open('artifacts/vm/receipt.json'))
-          assert r['result']=='passed' and r['network']=='-nic none'
+          assert r['result']=='passed' and r['network']=='restricted-mirror-proxy' and r['mirror_probe'] and r['mirror_transferred_bytes']>1000000
           PY
       - name: Publish only on verified VM pass
         if: success()
@@ -92,7 +92,7 @@ jobs:
           test -s "$iso"
           rm -f artifacts/vm/disposable-test.qcow2
           mkdir release-files
-          name=nixos-cn-offline-26.11-x86_64.iso
+          name=nixos-cn-26.11-x86_64.iso
           sha256sum "$iso" | awk -v n="$name" '{print $1 "  " n}' > release-files/SHA256SUMS
           bytes=$(stat -c %s "$iso")
           if [[ "$bytes" -lt 2147483648 ]]; then
@@ -105,15 +105,15 @@ jobs:
           set -eu
           cd "$(dirname "$0")"
           sha256sum -c PARTS-SHA256SUMS
-          test ! -e nixos-cn-offline-26.11-x86_64.iso
-          cat nixos-cn-offline-26.11-x86_64.iso.part-* > nixos-cn-offline-26.11-x86_64.iso
+          test ! -e nixos-cn-26.11-x86_64.iso
+          cat nixos-cn-26.11-x86_64.iso.part-* > nixos-cn-26.11-x86_64.iso
           sha256sum -c SHA256SUMS
           SH
             chmod +x release-files/reassemble.sh
           fi
           cp artifacts/flake.lock artifacts/vm/receipt.json release-files/
           tag="v26.11-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          gh release create "$tag" --target "$GITHUB_SHA" --draft --title "NixOS CN Offline 26.11 ($GITHUB_RUN_ID)" --notes "CI verified disconnected graphical installation and boot using the exact ISO. See receipt.json. If split, download all parts, PARTS-SHA256SUMS, SHA256SUMS and reassemble.sh; run sh reassemble.sh. Never write a split part to USB. This is an unofficial custom image."
+          gh release create "$tag" --target "$GITHUB_SHA" --draft --title "NixOS CN Network 26.11 ($GITHUB_RUN_ID)" --notes "CI verified graphical installation and boot using the exact ISO under a restricted domestic mirror only network simulation. This is not a test physically inside mainland China. See receipt.json. If split, download all parts, PARTS-SHA256SUMS, SHA256SUMS and reassemble.sh; run sh reassemble.sh. Never write a split part to USB. This is an unofficial custom image."
           gh release upload "$tag" release-files/*
           gh release edit "$tag" --draft=false
       - name: Retain useful logs, no multi-GB disk artifacts

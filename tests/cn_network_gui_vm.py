@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real QEMU, no NIC. Only ever erase the empty CI-owned qcow2 disk.
+"""Real QEMU with restricted mirror-only network. Only ever erase the empty CI-owned qcow2 disk.
 Screenshots and OCR retained, fail closed if an expected wizard screen is absent.
 No automatic install hooks are included in the distributed ISO.
 """
@@ -13,11 +13,11 @@ if not code.exists():code=pathlib.Path('/usr/share/OVMF/OVMF_CODE.fd');vars=path
 assert code.is_file() and vars.is_file();shutil.copyfile(vars,VARS)
 subprocess.run(['qemu-img','create','-f','qcow2',str(DISK),'40G'],check=True)
 assert DISK.is_file() and DISK.stat().st_size<10_000_000 and OUT in DISK.parents
-receipt={'network':'-nic none','disk':str(DISK.name),'guest_only':True,'steps':[],'iso':ISO.name,'result':'not passed'}
+receipt={'network':'restricted-mirror-proxy','disk':str(DISK.name),'guest_only':True,'steps':[],'iso':ISO.name,'result':'not passed'}
 class VM:
  def start(self,installer):
   if SOCK.exists():SOCK.unlink()
-  opts=['qemu-system-x86_64','-machine','q35,accel=kvm:tcg','-cpu','max' if not os.access('/dev/kvm',os.R_OK|os.W_OK) else 'host','-smp','4','-m','6144','-nic','none','-display','none','-vga','virtio','-device','qemu-xhci','-device','usb-tablet','-drive',f'if=pflash,format=raw,readonly=on,file={code}','-drive',f'if=pflash,format=raw,file={VARS}','-drive',f'file={DISK},format=qcow2,if=virtio,serial=CI_OFFLINE_TEST_DISK','-qmp',f'unix:{SOCK},server=on,wait=off','-serial',f'file:{CTRL}','-no-reboot']
+  opts=['qemu-system-x86_64','-machine','q35,accel=kvm:tcg','-cpu','max' if not os.access('/dev/kvm',os.R_OK|os.W_OK) else 'host','-smp','4','-m','6144','-netdev','user,id=n0,restrict=on,guestfwd=tcp:10.0.2.100:3128-cmd:nc 127.0.0.1 3128','-device','virtio-net-pci,netdev=n0','-display','none','-vga','virtio','-device','qemu-xhci','-device','usb-tablet','-drive',f'if=pflash,format=raw,readonly=on,file={code}','-drive',f'if=pflash,format=raw,file={VARS}','-drive',f'file={DISK},format=qcow2,if=none,id=testdrive','-device','virtio-blk-pci,drive=testdrive,serial=CI_CN_TEST_DISK','-qmp',f'unix:{SOCK},server=on,wait=off','-serial',f'file:{CTRL}','-no-reboot']
   if installer:opts+=['-cdrom',str(ISO),'-boot','d']
   else:opts+=['-boot','c']
   self.p=subprocess.Popen(opts,stdout=open(OUT/'qemu-stdout.log','ab'),stderr=subprocess.STDOUT);self.socket=socket.socket(socket.AF_UNIX);end=time.monotonic()+25
@@ -58,7 +58,7 @@ class VM:
   found=[r for r in rows if re.search(pattern,r[0],re.I)];assert found,(pattern,rows);_,x,y,w,h=sorted(found,key=lambda r:r[2],reverse=prefer_bottom)[0];self.click(x+w//2,y+h//2)
  def keys(self,seq):self.cmd('human-monitor-command',{'command-line':'sendkey '+seq+' 40'});time.sleep(.09)
  def text(self,s):
-  special={' ':'spc','-':'minus','_':'shift-minus','.':'dot','/':'slash',':':'shift-semicolon','=':'equal','&':'shift-7','!':'shift-1','@':'shift-2','>':'shift-dot','<':'shift-comma','|':'shift-backslash','"':'shift-apostrophe',"'":'apostrophe','(':'shift-9',')':'shift-0'}
+  special={' ':'spc','-':'minus','_':'shift-minus','.':'dot','/':'slash',':':'shift-semicolon','=':'equal','&':'shift-7','!':'shift-1','@':'shift-2','>':'shift-dot','<':'shift-comma','|':'shift-backslash','"':'shift-apostrophe',"'":'apostrophe','(':'shift-9',')':'shift-0','$':'shift-4',';':'semicolon'}
   for c in s:
    if c.isupper():self.keys('shift-'+c.lower())
    elif c.isalnum():self.keys(c)
@@ -70,13 +70,32 @@ class VM:
   try:self.p.wait(timeout=15)
   except subprocess.TimeoutExpired:self.p.terminate();self.p.wait(timeout=10)
   self.socket.close()
-vm=VM();password='OfflineTest42';username='offlinecheck'
+vm=VM();password='NetworkTest42';username='cncheck'
 try:
+ proxy=subprocess.Popen([sys.executable,'-u',str(pathlib.Path(__file__).with_name('mirror_proxy.py'))],stdout=open(OUT/'mirror-proxy.log','w'),stderr=subprocess.STDOUT)
+ time.sleep(1);assert proxy.poll() is None
  vm.start(True)
- # Installer is stock GNOME live autostart. If launcher is not open, launch the stock executable.
- rows=vm.wait('live-boot',r'Welcome|Install NixOS|NixOS Installer|Activities',360)
- if not any(re.search('Welcome|NixOS Installer',x[0],re.I) for x in rows):
-  vm.keys('alt-f2');vm.text('calamares');vm.keys('ret')
+ vm.wait('live-boot',r'Welcome|Install NixOS|NixOS Installer|Activities',360)
+ # Configure only this disposable test session via standard systemd and shell.
+ # Restrict QEMU to the forwarder: no ordinary Internet egress.
+ vm.keys('ctrl-alt-f3')
+ rows=vm.wait('live-tty',r'login:|nixos@|nixos\$',120)
+ if any('login:' in r[0].lower() for r in rows):vm.text('nixos');vm.keys('ret')
+ vm.wait('live-shell',r'nixos@|nixos\$',60)
+ proxyurl='http://10.0.2.100:3128'
+ vm.text('sudo systemctl set-environment http_proxy='+proxyurl+' https_proxy='+proxyurl+' && sudo systemctl restart nix-daemon && sudo pkill -x calamares');vm.keys('ret')
+ time.sleep(5)
+ vm.text('export https_proxy='+proxyurl+' http_proxy='+proxyurl);vm.keys('ret')
+ vm.text('curl -fsS --max-time 40 https://mirrors.tuna.tsinghua.edu.cn/nix-channels/store/nix-cache-info || curl -fsS --max-time 40 https://mirrors.ustc.edu.cn/nix-channels/store/nix-cache-info');vm.keys('ret')
+ vm.wait('mirror-cache-info',r'StoreDir: /nix/store',100)
+ vm.text('curl -fsS --max-time 15 https://cache.nixos.org/nix-cache-info || echo OFFICIAL_BLOCKED');vm.keys('ret')
+ vm.wait('official-blocked',r'^OFFICIAL_BLOCKED$',40)
+ receipt['mirror_probe']=True
+ vm.keys('ctrl-alt-f1')
+ try:vm.wait('gui-return',r'Activities|Welcome|Install NixOS|NixOS Installer|Search',25)
+ except RuntimeError:
+  vm.keys('ctrl-alt-f2');vm.wait('gui-return',r'Activities|Welcome|Install NixOS|NixOS Installer|Search',60)
+ vm.keys('alt-f2');vm.text('env https_proxy='+proxyurl+' http_proxy='+proxyurl+' calamares');vm.keys('ret')
  rows=vm.wait('welcome',r'Welcome|Welcome to',220);vm.next(rows)
  rows=vm.wait('locale',r'Region|Zone|Location',120);vm.next(rows)
  rows=vm.wait('keyboard',r'Keyboard|Layout',120);vm.next(rows)
@@ -86,9 +105,10 @@ try:
  # Determine the first field geometry from label near the full-name field.
  label=next(r for r in rows if re.search(r'What is your name|Full name|Your name',r[0],re.I));_,xx,yy,ww,hh=label
  vm.click(min(vm.wh[0]-100,max(xx+ww+65,int(vm.wh[0]*.66))),yy+hh//2)
- vm.keys('ctrl-a');vm.text('Offline Check');vm.keys('tab');vm.keys('ctrl-a');vm.text(username);vm.keys('tab');vm.keys('ctrl-a');vm.text('offline-test');vm.keys('tab');vm.text(password);vm.keys('tab');vm.text(password)
- rows=vm.wait('users-filled',r'offlinecheck|offline-test',30);vm.next(rows)
+ vm.keys('ctrl-a');vm.text('CN Check');vm.keys('tab');vm.keys('ctrl-a');vm.text(username);vm.keys('tab');vm.keys('ctrl-a');vm.text('cn-test');vm.keys('tab');vm.text(password);vm.keys('tab');vm.text(password)
+ rows=vm.wait('users-filled',r'cncheck|cn-test',30);vm.next(rows)
  rows=vm.wait('desktop',r'GNOME|Plasma|No desktop',100);vm.click_text(rows,r'\bPlasma\b');vm.next(rows)
+ rows=vm.wait('unfree',r'Unfree|Proprietary|Non-free',100);vm.next(rows)
  rows=vm.wait('partition',r'Erase disk|Manual partition',150)
  # Only this brand-new QCOW2 is attached to this isolated VM; no host disk access.
  vm.click_text(rows,r'Erase disk');rows=vm.wait('partition-selected',r'Erase disk|Next',30);vm.next(rows)
@@ -98,13 +118,17 @@ try:
  # Verify completion, not early slideshow. Require explicit done text.
  assert any(re.search(r'All done|Installation complete|Restart now',x[0],re.I) for x in rows),rows
  time.sleep(5);vm.stop();vm.start(False)
- rows=vm.wait('installed-boot',r'Offline Check|offlinecheck|Login|Password|NixOS',420)
- vm.keys('ctrl-alt-f3');rows=vm.wait('installed-tty',r'login:',120);vm.text(username);vm.keys('ret');vm.wait('password',r'Password:',30);vm.text(password);vm.keys('ret');vm.wait('shell',r'offlinecheck|offline-test|\$',40)
- cmd='nixos-version && id && test -f /etc/nixos/cn-defaults.nix && systemctl is-active display-manager && systemctl is-enabled nix-gc.timer && nix-instantiate --find-file nixpkgs && echo CN_OFFLINE_VM_PASSED'
- vm.text(cmd);vm.keys('ret');vm.wait('health',r'^CN_OFFLINE_VM_PASSED$',180)
- receipt['result']='passed';receipt['checks']=['no NIC','Calamares graphical partition and explicit confirmation','chosen Plasma desktop','installation complete','reboot from installed disk','normal account login','NixOS version and display manager','offline Nixpkgs eval','GC timer','CN config installed']
+ rows=vm.wait('installed-boot',r'CN Check|cncheck|Login|Password|NixOS',420)
+ vm.keys('ctrl-alt-f3');rows=vm.wait('installed-tty',r'login:',120);vm.text(username);vm.keys('ret');vm.wait('password',r'Password:',30);vm.text(password);vm.keys('ret');vm.wait('shell',r'cncheck|cn-test|\$',40)
+ cmd='nixos-version && id && test -f /etc/nixos/cn-defaults.nix && systemctl is-active display-manager && systemctl is-enabled nix-gc.timer && nix-instantiate --find-file nixpkgs && grep -q mirrors.tuna /etc/nix/nix.conf && grep -q cache.nixos.org /etc/nix/nix.conf && echo CN_NETWORK_VM_PASSED'
+ vm.text(cmd);vm.keys('ret');vm.wait('health',r'^CN_NETWORK_VM_PASSED$',180)
+ entries=[json.loads(l) for l in (OUT/'mirror-proxy.log').read_text().splitlines() if l.startswith('{')]
+ receipt['mirror_transferred_bytes']=sum(x['down'] for x in entries if x['result']=='connected');assert receipt['mirror_transferred_bytes']>1000000, 'No substantial domestic cache downloads observed'
+ receipt['result']='passed';receipt['checks']=['restricted mirror-only network, official cache blocked','Calamares graphical partition and explicit confirmation','chosen Plasma desktop','installation complete','reboot from installed disk','normal account login','NixOS version and display manager','Nixpkgs eval and installed cache settings','GC timer','CN config installed']
 finally:
  (OUT/'receipt.json').write_text(json.dumps(receipt,indent=2));
  try:vm.stop()
+ except Exception:pass
+ try:proxy.terminate();proxy.wait(timeout=10)
  except Exception:pass
  # Disposable disk never published, screenshots and logs retained only.

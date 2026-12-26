@@ -10,16 +10,18 @@ in {
       '';
     });
   }) ];
-  # No remote substituter is required or contacted during installation.
-  nix.settings.substituters = lib.mkForce [ ];
-  nix.settings.flake-registry = "";
+  # Domestic binary caches first, original upstream cache as fallback.
+  nix.settings.substituters = lib.mkForce [
+    "https://mirrors.tuna.tsinghua.edu.cn/nix-channels/store?priority=10"
+    "https://mirrors.ustc.edu.cn/nix-channels/store?priority=20"
+    "https://cache.nixos.org?priority=40"
+  ];
   nix.settings.experimental-features = [ "nix-command" "flakes" ];
-  nix.settings.fallback = false;
   nix.settings.require-sigs = true;
-  # Pin the live Nix path to the same Nixpkgs tree included on disc.
-  nix.nixPath = [ "nixpkgs=${pkgs.path}" ];
-  isoImage.edition = lib.mkForce "cn-offline";
-  isoImage.volumeID = lib.mkForce "NIXOS_CN_OFFLINE";
+  nix.settings.connect-timeout = 10;
+  nix.settings.download-attempts = 3;
+  isoImage.edition = lib.mkForce "cn";
+  isoImage.volumeID = lib.mkForce "NIXOS_CN";
   isoImage.squashfsCompression = "zstd -Xcompression-level 15";
   isoImage.storeContents = lib.mkAfter [ defaults pkgs.path ];
   environment.systemPackages = [ pkgs.noto-fonts-cjk-sans ];
