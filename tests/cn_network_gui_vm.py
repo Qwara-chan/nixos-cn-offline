@@ -3,7 +3,7 @@
 Screenshots and OCR retained, fail closed if an expected wizard screen is absent.
 No automatic install hooks are included in the distributed ISO.
 """
-import csv,io,json,os,pathlib,re,shutil,socket,subprocess,sys,time
+import csv,io,json,os,pathlib,re,shutil,socket,socketserver,select,threading,subprocess,sys,time
 from PIL import Image
 ISO=pathlib.Path(sys.argv[1]).resolve();OUT=pathlib.Path(sys.argv[2]).resolve();OUT.mkdir(parents=True,exist_ok=True)
 DISK=OUT/'disposable-test.qcow2';SOCK=OUT/'qmp.sock';VARS=OUT/'OVMF_VARS.fd';CTRL=OUT/'qemu-serial.log'
@@ -14,10 +14,34 @@ assert code.is_file() and vars.is_file();shutil.copyfile(vars,VARS)
 subprocess.run(['qemu-img','create','-f','qcow2',str(DISK),'40G'],check=True)
 assert DISK.is_file() and DISK.stat().st_size<10_000_000 and OUT in DISK.parents
 receipt={'network':'restricted-mirror-proxy','disk':str(DISK.name),'guest_only':True,'steps':[],'iso':ISO.name,'result':'not passed'}
+# CI-only direct TLS forwarding, no MITM and no general guest Internet route.
+# Mirror requests that lose proxy env still use actual upstream TLS and original signatures.
+RELAY_LOG=OUT/'mirror-relay.log';RELAY_LOCK=threading.Lock();relays=[]
+class MirrorRelay(socketserver.BaseRequestHandler):
+ def handle(self):
+  remote=None;up=down=0;result='failed';name=self.server.mirror
+  try:
+   remote=socket.create_connection((name,443),timeout=20);result='connected'
+   while True:
+    ready,_,_=select.select([self.request,remote],[],[],120)
+    if not ready:break
+    for src in ready:
+     data=src.recv(65536)
+     if not data:return
+     if src is remote:self.request.sendall(data);down+=len(data)
+     else:remote.sendall(data);up+=len(data)
+  except OSError:pass
+  finally:
+   if remote:remote.close()
+   with RELAY_LOCK:
+    with RELAY_LOG.open('a') as f:f.write(json.dumps(dict(destination=name+':443',result=result,up=up,down=down))+'\n')
+class RelayServer(socketserver.ThreadingTCPServer):
+ allow_reuse_address=True;daemon_threads=True
+ def __init__(self,port,host):self.mirror=host;super().__init__(('127.0.0.1',port),MirrorRelay)
 class VM:
  def start(self,installer):
   if SOCK.exists():SOCK.unlink()
-  opts=['qemu-system-x86_64','-machine','q35,accel=kvm:tcg','-cpu','max' if not os.access('/dev/kvm',os.R_OK|os.W_OK) else 'host','-smp','4','-m','6144','-netdev','user,id=n0,restrict=on,guestfwd=tcp:10.0.2.100:3128-cmd:nc 127.0.0.1 3128','-device','virtio-net-pci,netdev=n0','-display','none','-vga','virtio','-device','qemu-xhci','-device','usb-tablet','-drive',f'if=pflash,format=raw,readonly=on,file={code}','-drive',f'if=pflash,format=raw,file={VARS}','-drive',f'file={DISK},format=qcow2,if=none,id=testdrive','-device','virtio-blk-pci,drive=testdrive,serial=CI_CN_TEST_DISK','-qmp',f'unix:{SOCK},server=on,wait=off','-serial',f'file:{CTRL}','-no-reboot']
+  opts=['qemu-system-x86_64','-machine','q35,accel=kvm:tcg','-cpu','max' if not os.access('/dev/kvm',os.R_OK|os.W_OK) else 'host','-smp','4','-m','6144','-netdev','user,id=n0,restrict=on,guestfwd=tcp:10.0.2.100:3128-cmd:nc 127.0.0.1 3128,guestfwd=tcp:10.0.2.101:443-cmd:nc 127.0.0.1 3129,guestfwd=tcp:10.0.2.102:443-cmd:nc 127.0.0.1 3130','-device','virtio-net-pci,netdev=n0','-display','none','-vga','virtio','-device','qemu-xhci','-device','usb-tablet','-drive',f'if=pflash,format=raw,readonly=on,file={code}','-drive',f'if=pflash,format=raw,file={VARS}','-drive',f'file={DISK},format=qcow2,if=none,id=testdrive','-device','virtio-blk-pci,drive=testdrive,serial=CI_CN_TEST_DISK','-qmp',f'unix:{SOCK},server=on,wait=off','-serial',f'file:{CTRL}','-no-reboot']
   if installer:opts+=['-cdrom',str(ISO),'-boot','d']
   else:opts+=['-boot','c']
   self.p=subprocess.Popen(opts,stdout=open(OUT/'qemu-stdout.log','ab'),stderr=subprocess.STDOUT);self.socket=socket.socket(socket.AF_UNIX);end=time.monotonic()+25
@@ -74,6 +98,8 @@ vm=VM();password='citrus4829';username='alice'
 try:
  proxy=subprocess.Popen([sys.executable,'-u',str(pathlib.Path(__file__).with_name('mirror_proxy.py'))],stdout=open(OUT/'mirror-proxy.log','w'),stderr=subprocess.STDOUT)
  time.sleep(1);assert proxy.poll() is None
+ for port,host in ((3129,'mirrors.tuna.tsinghua.edu.cn'),(3130,'mirrors.ustc.edu.cn')):
+  srv=RelayServer(port,host);relays.append(srv);threading.Thread(target=srv.serve_forever,daemon=True).start()
  vm.start(True)
  vm.wait('live-boot',r'Welcome|Install NixOS|NixOS Installer|Activities',360)
  # Configure only this disposable test session via standard systemd and shell.
@@ -82,6 +108,18 @@ try:
  rows=vm.wait('live-tty',r'login:|nixos@|nixos\$',120)
  if any('login:' in r[0].lower() and 'automatic login' not in r[0].lower() for r in rows) and not any('nixos@' in r[0].lower() for r in rows):vm.text('nixos');vm.keys('ret')
  vm.wait('live-shell',r'nixos@|nixos\$',60)
+ # Only change this disposable live guest, NOT the distributed ISO or target configuration.
+ vm.text('sudo cp /etc/hosts /tmp/cn-test-hosts');vm.keys('ret');time.sleep(1)
+ for addr,host in (('10.0.2.101','mirrors.tuna.tsinghua.edu.cn'),('10.0.2.102','mirrors.ustc.edu.cn')):
+  vm.text('echo '+addr+' '+host+' | sudo tee -a /tmp/cn-test-hosts');vm.keys('ret');time.sleep(1)
+ vm.text('sudo mount --bind /tmp/cn-test-hosts /etc/hosts');vm.keys('ret');time.sleep(1)
+ vm.text('curl --noproxy mirrors.tuna.tsinghua.edu.cn -fsS --max-time 40 https://mirrors.tuna.tsinghua.edu.cn/nix-channels/store/nix-cache-info');vm.keys('ret')
+ vm.wait('direct-tls-cache-info',r'StoreDir: /nix/store',100)
+ direct=[json.loads(l) for l in RELAY_LOG.read_text().splitlines() if l.startswith('{')]
+ assert any(x['destination']=='mirrors.tuna.tsinghua.edu.cn:443' and x['result']=='connected' and x['down']>0 for x in direct),direct
+ receipt['direct_tls_relay_verified']=True
+ vm.text('curl --noproxy cache.nixos.org -fsS --max-time 15 https://cache.nixos.org/nix-cache-info || echo DIRECTBLOCKED');vm.keys('ret');vm.wait('direct-official-denied',r'^DIRECTBLOCKED$',40)
+ receipt['network_transport']='restricted QEMU guestfwd: allow-listed CONNECT plus host-mapped direct TLS to two mirrors'
  proxyurl='http://10.0.2.100:3128'
  vm.text('sudo systemctl set-environment http_proxy='+proxyurl+' https_proxy='+proxyurl+' && sudo systemctl restart nix-daemon && sudo pkill -x calamares');vm.keys('ret')
  time.sleep(5)
@@ -142,7 +180,7 @@ try:
    receipt['steps'].append({'stage':'confirm-dialog-dismissed'});print('Explicit disposable disk install confirmation dismissed',flush=True);break
   time.sleep(3)
  else:raise RuntimeError(f'Explicit install confirmation did not close: {rows!r}')
- rows=vm.wait('install-complete',r'All done|Installation complete|Restart now|Done',3600)
+ rows=vm.wait('install-complete',r'All done|Installation complete|Restart now|Installation Failed|nixos-install failed',3600)
  # Verify completion, not early slideshow. Require explicit done text.
  assert any(re.search(r'All done|Installation complete|Restart now',x[0],re.I) for x in rows),rows
  time.sleep(5);vm.stop();vm.start(False)
@@ -151,7 +189,10 @@ try:
  cmd='nixos-version && id && test -f /etc/nixos/cn-defaults.nix && systemctl is-active display-manager && systemctl is-enabled nix-gc.timer && nix-instantiate --find-file nixpkgs && grep -q mirrors.tuna /etc/nix/nix.conf && grep -q cache.nixos.org /etc/nix/nix.conf && echo CN_NETWORK_VM_PASSED'
  vm.text(cmd);vm.keys('ret');vm.wait('health',r'^CN\s*_\s*NETWORK\s*_\s*VM\s*_\s*PASSED$',180)
  entries=[json.loads(l) for l in (OUT/'mirror-proxy.log').read_text().splitlines() if l.startswith('{')]
- receipt['mirror_transferred_bytes']=sum(x['down'] for x in entries if x['result']=='connected');assert receipt['mirror_transferred_bytes']>1000000, 'No substantial domestic cache downloads observed'
+ relay_entries=[json.loads(l) for l in RELAY_LOG.read_text().splitlines() if l.startswith('{')]
+ receipt['proxy_transferred_bytes']=sum(x['down'] for x in entries if x['result']=='connected')
+ receipt['direct_relay_transferred_bytes']=sum(x['down'] for x in relay_entries if x['result']=='connected')
+ receipt['mirror_transferred_bytes']=receipt['proxy_transferred_bytes']+receipt['direct_relay_transferred_bytes'];assert receipt['mirror_transferred_bytes']>1000000, 'No substantial domestic cache downloads observed'
  receipt['result']='passed';receipt['checks']=['restricted mirror-only network, official cache blocked','Calamares graphical partition and explicit confirmation','chosen Plasma desktop','installation complete','reboot from installed disk','normal account login','NixOS version and display manager','Nixpkgs eval and installed cache settings','GC timer','CN config installed']
 finally:
  (OUT/'receipt.json').write_text(json.dumps(receipt,indent=2));
@@ -159,4 +200,7 @@ finally:
  except Exception:pass
  try:proxy.terminate();proxy.wait(timeout=10)
  except Exception:pass
+ for srv in relays:
+  try:srv.shutdown();srv.server_close()
+  except Exception:pass
  # Disposable disk never published, screenshots and logs retained only.
