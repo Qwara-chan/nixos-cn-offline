@@ -181,6 +181,27 @@ try:
   time.sleep(3)
  else:raise RuntimeError(f'Explicit install confirmation did not close: {rows!r}')
  rows=vm.wait('install-complete',r'All done|Installation complete|Restart now|Installation Failed|nixos-install failed',3600)
+ # Preserve the original fail-closed gate, but collect complete guest logs before teardown.
+ if not any(re.search(r'All done|Installation complete|Restart now',x[0],re.I) for x in rows):
+  try:
+   vm.keys('ctrl-alt-f3')
+   vm.wait('failure-tty',r'nixos@|nixos\$',60)
+   # Explicitly redirect from the disposable guest into QEMU's CI-only serial sink.
+   diagnostic="sudo sh -c '(echo CN_DIAG_BEGIN; journalctl -b -u nix-daemon --no-pager -n 180; tail -n 220 /var/log/Calamares.log /var/log/calamares.log /root/.cache/calamares/session.log /home/nixos/.cache/calamares/session.log; echo CN_DIAG_END) >/dev/ttyS0 2>&1'"
+   vm.text(diagnostic);vm.keys('ret')
+   deadline=time.monotonic()+90
+   while time.monotonic()<deadline:
+    if CTRL.exists() and 'CN_DIAG_END' in CTRL.read_text(errors='replace'):break
+    time.sleep(2)
+   serial=CTRL.read_text(errors='replace') if CTRL.exists() else ''
+   if 'CN_DIAG_BEGIN' in serial:
+    # Only actual disposable-guest diagnostics; never emit arbitrary environment variables.
+    observed=serial.split('CN_DIAG_BEGIN',1)[-1].split('CN_DIAG_END',1)[0]
+    (OUT/'guest-install-failure.log').write_text(observed)
+    lines=[line for line in observed.splitlines() if re.search(r'error|warning|failed|cannot|could not|unable|denied|substitut|narinfo|building|copying',line,re.I)]
+    print('GUEST FAILURE DIAGNOSTICS:', '\n'.join(lines[-120:]),flush=True)
+   else:print('Guest diagnostic serial marker missing',flush=True)
+  except Exception as exc:print('Guest diagnostic collection failed:',repr(exc),flush=True)
  # Verify completion, not early slideshow. Require explicit done text.
  assert any(re.search(r'All done|Installation complete|Restart now',x[0],re.I) for x in rows),rows
  time.sleep(5);vm.stop();vm.start(False)
