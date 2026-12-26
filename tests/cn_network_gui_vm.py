@@ -53,10 +53,10 @@ class VM:
   raise RuntimeError(f'{label}: expected {pattern!r}, got {last!r}')
  def click(self,x,y):
   w,h=self.wh;assert 0<=x<w and 0<=y<h
-  self.cmd('input-send-event',{'events':[{'type':'abs','data':{'axis':'x','value':int(x*32767/w)}},{'type':'abs','data':{'axis':'y','value':int(y*32767/h)}},{'type':'btn','data':{'down':True,'button':'left'}}]});self.cmd('input-send-event',{'events':[{'type':'btn','data':{'down':False,'button':'left'}}]})
+  self.cmd('input-send-event',{'events':[{'type':'abs','data':{'axis':'x','value':int(x*32767/w)}},{'type':'abs','data':{'axis':'y','value':int(y*32767/h)}},{'type':'btn','data':{'down':True,'button':'left'}}]});self.cmd('input-send-event',{'events':[{'type':'btn','data':{'down':False,'button':'left'}}]});time.sleep(.45)
  def click_text(self,rows,pattern,prefer_bottom=False):
   found=[r for r in rows if re.search(pattern,r[0],re.I)];assert found,(pattern,rows);_,x,y,w,h=sorted(found,key=lambda r:r[2],reverse=prefer_bottom)[0];self.click(x+w//2,y+h//2)
- def keys(self,seq):self.cmd('human-monitor-command',{'command-line':'sendkey '+seq+' 40'});time.sleep(.09)
+ def keys(self,seq):self.cmd('human-monitor-command',{'command-line':'sendkey '+seq+' 120'});time.sleep(.32)
  def text(self,s):
   special={' ':'spc','-':'minus','_':'shift-minus','.':'dot','/':'slash',':':'shift-semicolon','=':'equal','&':'shift-7','!':'shift-1','@':'shift-2','>':'shift-dot','<':'shift-comma','|':'shift-backslash','"':'shift-apostrophe',"'":'apostrophe','(':'shift-9',')':'shift-0','$':'shift-4',';':'semicolon'}
   for c in s:
@@ -70,7 +70,7 @@ class VM:
   try:self.p.wait(timeout=15)
   except subprocess.TimeoutExpired:self.p.terminate();self.p.wait(timeout=10)
   self.socket.close()
-vm=VM();password='NetworkTest42';username='testuser'
+vm=VM();password='citrus4829';username='alice'
 try:
  proxy=subprocess.Popen([sys.executable,'-u',str(pathlib.Path(__file__).with_name('mirror_proxy.py'))],stdout=open(OUT/'mirror-proxy.log','w'),stderr=subprocess.STDOUT)
  time.sleep(1);assert proxy.poll() is None
@@ -111,14 +111,15 @@ try:
   match=[r for r in rows if re.search(pattern,r[0],re.I)]
   assert len(match)==1,(pattern,rows)
   _,x,y,w,h=match[0]
-  vm.click(x+offset_x,y+27);vm.keys('ctrl-a');vm.text(value)
+  vm.click(x+offset_x,y+27);time.sleep(.45);vm.keys('ctrl-a');vm.text(value);time.sleep(.5)
  field(r'What is your name',70,'CN Check')
  field(r'What name do you want to use to log in',70,username)
  field(r'Choose a password to keep your account safe',70,password)
  field(r'Choose a password to keep your account safe',270,password)
- field(r'Choose a password for the adm',70,password)
- field(r'Choose a password for the adm',270,password)
- rows=vm.wait('users-filled',r'test\s*user',45)
+ # Exercise the actual same-password checkbox to avoid unnecessary duplicate typing.
+ rows=vm.see('user-password-typed')
+ vm.click_text(rows,r'Use the same password for the administrator account');time.sleep(1)
+ rows=vm.wait('users-filled',r'\balice\b',45)
  assert not any(re.search(r'passwords do not match|password is too short',r[0],re.I) for r in rows),rows
  vm.next(rows)
  rows=vm.wait('desktop',r'GNOME|Plasma|No desktop',100);vm.click_text(rows,r'\bPlasma\b');vm.next(rows)
@@ -132,8 +133,8 @@ try:
  # Verify completion, not early slideshow. Require explicit done text.
  assert any(re.search(r'All done|Installation complete|Restart now',x[0],re.I) for x in rows),rows
  time.sleep(5);vm.stop();vm.start(False)
- rows=vm.wait('installed-boot',r'CN Check|testuser|Login|Password|NixOS',420)
- vm.keys('ctrl-alt-f3');rows=vm.wait('installed-tty',r'login:',120);vm.text(username);vm.keys('ret');vm.wait('password',r'Password:',30);vm.text(password);vm.keys('ret');vm.wait('shell',r'testuser|cn-test|\$',40)
+ rows=vm.wait('installed-boot',r'CN Check|alice|Login|Password|NixOS',420)
+ vm.keys('ctrl-alt-f3');rows=vm.wait('installed-tty',r'login:',120);vm.text(username);vm.keys('ret');vm.wait('password',r'Password:',30);vm.text(password);vm.keys('ret');vm.wait('shell',r'alice|cn-test|\$',40)
  cmd='nixos-version && id && test -f /etc/nixos/cn-defaults.nix && systemctl is-active display-manager && systemctl is-enabled nix-gc.timer && nix-instantiate --find-file nixpkgs && grep -q mirrors.tuna /etc/nix/nix.conf && grep -q cache.nixos.org /etc/nix/nix.conf && echo CN_NETWORK_VM_PASSED'
  vm.text(cmd);vm.keys('ret');vm.wait('health',r'^CN\s*_\s*NETWORK\s*_\s*VM\s*_\s*PASSED$',180)
  entries=[json.loads(l) for l in (OUT/'mirror-proxy.log').read_text().splitlines() if l.startswith('{')]
