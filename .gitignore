@@ -1,0 +1,7 @@
+result*
+*.iso
+*.iso.part*
+*.qcow2
+*.log
+__pycache__/
+artifacts/

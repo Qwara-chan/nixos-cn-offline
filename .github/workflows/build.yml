@@ -1,0 +1,134 @@
+name: Build and verify NixOS CN Offline
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+permissions:
+  contents: read
+concurrency:
+  group: nixos-cn-offline-main
+  cancel-in-progress: true
+jobs:
+  build-test-publish:
+    if: github.event.repository.visibility == 'public'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Free unused software on disposable hosted Linux runner
+        shell: bash
+        run: |
+          set -euxo pipefail
+          test "$RUNNER_OS" = Linux
+          df -h
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          sudo apt-get clean
+          df -h
+          test "$(df -B1 --output=avail / | tail -1)" -ge 24000000000
+      - name: Install Nix from pinned action
+        uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            sandbox = true
+            keep-outputs = false
+            keep-derivations = false
+      - name: Verify source and evaluate installer
+        run: |
+          set -euxo pipefail
+          mkdir -p artifacts
+          nix --version | tee artifacts/nix-version.txt
+          python3 -m py_compile scripts/patch-calamares.py tests/offline_gui_vm.py
+          nix flake lock
+          git add flake.lock
+          cp flake.lock artifacts/flake.lock
+          nix flake metadata --json > artifacts/flake-metadata.json
+          nix eval --raw .#nixosConfigurations.installer.config.system.build.isoImage.drvPath | tee artifacts/iso-drv.txt
+          nix eval --raw .#nixosConfigurations.sampleGnome.config.system.nixos.version | tee artifacts/nixos-version.txt
+          df -h | tee artifacts/disk-before-build.txt
+      - name: Build graphical ISO with original stable binary cache
+        run: |
+          set -o pipefail
+          nix build .#iso --print-build-logs --out-link result 2>&1 | tee artifacts/build.log
+          iso=$(find -L result/iso -maxdepth 1 -type f -name '*.iso' -print -quit)
+          test -n "$iso" && test -s "$iso"
+          readlink -f "$iso" > artifacts/iso-path.txt
+          sha256sum "$iso" | tee artifacts/iso-sha256.txt
+          df -h | tee artifacts/disk-after-build.txt
+          # Keep only final ISO closure and other live roots; VM test needs disk.
+          nix store gc || true
+      - name: Install QEMU and OCR tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils ovmf tesseract-ocr python3-pil
+          sudo apt-get clean
+          ls -l /dev/kvm || true
+          sudo chmod a+rw /dev/kvm || true
+      - name: Real fully disconnected graphical install and boot acceptance
+        run: |
+          set -euxo pipefail
+          iso=$(cat artifacts/iso-path.txt)
+          test -s "$iso"
+          /usr/bin/python3 -u tests/offline_gui_vm.py "$iso" artifacts/vm 2>&1 | tee artifacts/vm-test.log
+          python3 - <<'PY'
+          import json
+          r=json.load(open('artifacts/vm/receipt.json'))
+          assert r['result']=='passed' and r['network']=='-nic none'
+          PY
+      - name: Publish only on verified VM pass
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python3 -c 'import json; assert json.load(open("artifacts/vm/receipt.json"))["result"] == "passed"'
+          iso=$(cat artifacts/iso-path.txt)
+          test -s "$iso"
+          rm -f artifacts/vm/disposable-test.qcow2
+          mkdir release-files
+          name=nixos-cn-offline-26.11-x86_64.iso
+          sha256sum "$iso" | awk -v n="$name" '{print $1 "  " n}' > release-files/SHA256SUMS
+          bytes=$(stat -c %s "$iso")
+          if [[ "$bytes" -lt 2147483648 ]]; then
+            cp --reflink=auto "$iso" "release-files/$name"
+          else
+            split -b 1900M -d -a 3 "$iso" "release-files/$name.part-"
+            (cd release-files; sha256sum "$name".part-* > PARTS-SHA256SUMS)
+            cat > release-files/reassemble.sh <<'SH'
+          #!/bin/sh
+          set -eu
+          cd "$(dirname "$0")"
+          sha256sum -c PARTS-SHA256SUMS
+          test ! -e nixos-cn-offline-26.11-x86_64.iso
+          cat nixos-cn-offline-26.11-x86_64.iso.part-* > nixos-cn-offline-26.11-x86_64.iso
+          sha256sum -c SHA256SUMS
+          SH
+            chmod +x release-files/reassemble.sh
+          fi
+          cp artifacts/flake.lock artifacts/vm/receipt.json release-files/
+          tag="v26.11-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$tag" --target "$GITHUB_SHA" --draft --title "NixOS CN Offline 26.11 ($GITHUB_RUN_ID)" --notes "CI verified disconnected graphical installation and boot using the exact ISO. See receipt.json. If split, download all parts, PARTS-SHA256SUMS, SHA256SUMS and reassemble.sh; run sh reassemble.sh. Never write a split part to USB. This is an unofficial custom image."
+          gh release upload "$tag" release-files/*
+          gh release edit "$tag" --draft=false
+      - name: Retain useful logs, no multi-GB disk artifacts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: diagnostics-${{ github.run_id }}
+          path: |
+            artifacts/*.txt
+            artifacts/*.log
+            artifacts/*.json
+            artifacts/flake.lock
+            artifacts/vm/*.txt
+            artifacts/vm/*.log
+            artifacts/vm/*.png
+            artifacts/vm/receipt.json
+          retention-days: 3
+          if-no-files-found: warn
