@@ -128,7 +128,20 @@ try:
  # Only this brand-new QCOW2 is attached to this isolated VM; no host disk access.
  vm.click_text(rows,r'Erase disk');rows=vm.wait('partition-selected',r'Erase disk|Next',30);vm.next(rows)
  rows=vm.wait('summary',r'Summary|Install|Erase disk',100);vm.click_text(rows,r'\bInstall\b',True)
- rows=vm.wait('confirm-explicit-erase',r'Install now|Are you sure|Changes|Continue|Install',30);vm.click_text(rows,r'Install now|\bInstall\b|\bContinue\b',True)
+ # Match the modal control exactly; the underlying Summary also has an Install button.
+ rows=vm.wait('confirm-explicit-erase',r'^Install Now$',45)
+ assert any(re.search(r'Continue with Installation|make changes to your disk',r[0],re.I) for r in rows),rows
+ buttons=[r for r in rows if re.fullmatch(r'Install Now',r[0],re.I)];assert len(buttons)==1,rows
+ assert DISK.is_file() and OUT in DISK.parents and receipt['guest_only']
+ vm.click_text(rows,r'^Install Now$')
+ # Fail promptly if the modal is still open instead of waiting an hour.
+ confirm_deadline=time.monotonic()+90
+ while time.monotonic()<confirm_deadline:
+  rows=vm.see('confirm-after-click')
+  if not any(re.search(r'^Install Now$|Continue with Installation',r[0],re.I) for r in rows):
+   receipt['steps'].append({'stage':'confirm-dialog-dismissed'});print('Explicit disposable disk install confirmation dismissed',flush=True);break
+  time.sleep(3)
+ else:raise RuntimeError(f'Explicit install confirmation did not close: {rows!r}')
  rows=vm.wait('install-complete',r'All done|Installation complete|Restart now|Done',3600)
  # Verify completion, not early slideshow. Require explicit done text.
  assert any(re.search(r'All done|Installation complete|Restart now',x[0],re.I) for x in rows),rows
