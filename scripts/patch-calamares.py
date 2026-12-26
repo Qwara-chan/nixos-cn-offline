@@ -33,6 +33,12 @@ precopy = '''    # Copy the live channel locally, preserving standard initial ch
         if cn_refs:
             return (_("Unexpected references in local channel source"), cn_refs)
         cn_hash = cn_nix_store(["--query", "--hash", cn_channel])
+        # Pinned ISO channel is a wrapper containing nixos/ (the actual
+        # Nixpkgs tree). The installer evaluates on the live host, so use
+        # its verified path, not the target store's newly registered path.
+        cn_eval_source = cn_channel + "/nixos"
+        subprocess.check_output(["test", "-f", cn_eval_source + "/nixos/default.nix"],
+            stderr=subprocess.STDOUT, text=True)
         cn_target = cn_nix_store(["--store", root_mount_point, "--add-fixed", "--recursive", "sha256", cn_channel])
         if not cn_target.startswith("/nix/store/") or "\\n" in cn_target:
             return (_("Invalid local channel target"), cn_target)
@@ -45,7 +51,7 @@ precopy = '''    # Copy the live channel locally, preserving standard initial ch
         return (_("Local channel copy failed"), e.output)
 '''
 s=one(s,'    # build nixos-install command\n',precopy+'    # build nixos-install command\n')
-s=one(s,'            "--no-root-passwd",','            "--no-root-passwd",\n            "--channel", cn_channel,\n            "--option", "substituters", "https://mirrors.tuna.tsinghua.edu.cn/nix-channels/store?priority=10 https://mirrors.ustc.edu.cn/nix-channels/store?priority=20 https://cache.nixos.org?priority=40",')
+s=one(s,'            "--no-root-passwd",','            "--no-root-passwd",\n            "--channel", cn_channel,\n            "-I", "nixpkgs=" + cn_eval_source,\n            "--option", "flake-registry", "",\n            "--option", "substituters", "https://mirrors.tuna.tsinghua.edu.cn/nix-channels/store?priority=10 https://mirrors.ustc.edu.cn/nix-channels/store?priority=20 https://cache.nixos.org?priority=40",')
 ast.parse(s);main.write_text(s)
 s=settings.read_text();s=one(s,'prompt-install: false','prompt-install: true')
 assert all('  - '+x+'\n' in s for x in ('users','packagechooser','notesqml@unfree','partition','summary'))
