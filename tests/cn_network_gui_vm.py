@@ -225,10 +225,11 @@ try:
   raise RuntimeError(f'Installed getty did not become ready: {last!r}')
  print('Installed disk getty observed; testing normal account and health',flush=True)
  vm.text(username);vm.keys('ret');vm.wait('password',r'Password:',30);vm.text(password);vm.keys('ret');vm.wait('shell',r'alice@|alice\$|\$',40)
- # Construct the witness with empty shell expansions so the literal success
- # token cannot be mistaken for an echoed (possibly wrapped) command.
- cmd="nixos-version && id && test -f /etc/nixos/cn-defaults.nix && systemctl is-active display-manager && systemctl is-enabled nix-gc.timer && nix-instantiate --find-file nixpkgs && grep -q mirrors.tuna /etc/nix/nix.conf && grep -q cache.nixos.org /etc/nix/nix.conf && echo CN_NETWORK$''_VM_$''PASSED"
- vm.text(cmd);vm.keys('ret');vm.wait('health',r'^CN\s*_\s*NETWORK\s*_\s*VM\s*_\s*PASSED$',180)
+ # Use separate quoted plain words so the OCR witness is legible, while
+ # the exact standalone success phrase never occurs in the typed command.
+ cmd="nixos-version && id && test -f /etc/nixos/cn-defaults.nix && systemctl is-active display-manager && systemctl is-enabled nix-gc.timer && nix-instantiate --find-file nixpkgs && grep -q mirrors.tuna /etc/nix/nix.conf && grep -q cache.nixos.org /etc/nix/nix.conf && echo 'SYSTEM' 'HEALTH' 'PASSED'"
+ vm.text(cmd);vm.keys('ret');rows=vm.wait('health',r'^SYSTEM\s+HEALTH\s+PASSED$',180)
+ print('Installed system health witness:',[r[0] for r in rows if re.fullmatch(r'SYSTEM\s+HEALTH\s+PASSED',r[0],re.I)],flush=True)
  entries=[json.loads(l) for l in (OUT/'mirror-proxy.log').read_text().splitlines() if l.startswith('{')]
  relay_entries=[json.loads(l) for l in RELAY_LOG.read_text().splitlines() if l.startswith('{')]
  receipt['proxy_transferred_bytes']=sum(x['down'] for x in entries if x['result']=='connected')
