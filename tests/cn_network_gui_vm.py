@@ -87,7 +87,10 @@ class VM:
    if c.isupper():self.keys('shift-'+c.lower())
    elif c.isalnum():self.keys(c)
    else:self.keys(special[c])
- def next(self,rows):self.click_text(rows,r'\bNext\b',True);time.sleep(1)
+ def next(self,rows):
+  if any(re.search(r'Installation cannot continue|not enough drive space',r[0],re.I) for r in rows):raise RuntimeError(f'Installer requirement failure: {rows!r}')
+  found=[r for r in rows if re.fullmatch(r'Next',r[0],re.I)];assert len(found)==1,('Expected exactly one Next button',rows)
+  self.click_text(rows,r'^Next$');time.sleep(1)
  def stop(self):
   try:self.cmd('quit')
   except Exception:pass
@@ -121,7 +124,7 @@ try:
  vm.text('curl --noproxy cache.nixos.org -fsS --max-time 15 https://cache.nixos.org/nix-cache-info || echo DIRECTBLOCKED');vm.keys('ret');vm.wait('direct-official-denied',r'^DIRECTBLOCKED$',40)
  receipt['network_transport']='restricted QEMU guestfwd: allow-listed CONNECT plus host-mapped direct TLS to two mirrors'
  proxyurl='http://10.0.2.100:3128'
- vm.text('sudo systemctl set-environment http_proxy='+proxyurl+' https_proxy='+proxyurl+' && sudo systemctl restart nix-daemon && sudo pkill -x calamares');vm.keys('ret')
+ vm.text('sudo systemctl set-environment http_proxy='+proxyurl+' https_proxy='+proxyurl+' && sudo systemctl restart nix-daemon');vm.keys('ret')
  time.sleep(5)
  vm.text('export https_proxy='+proxyurl+' http_proxy='+proxyurl);vm.keys('ret')
  vm.text('curl -fsS --max-time 40 https://mirrors.tuna.tsinghua.edu.cn/nix-channels/store/nix-cache-info || curl -fsS --max-time 40 https://mirrors.ustc.edu.cn/nix-channels/store/nix-cache-info');vm.keys('ret')
@@ -134,13 +137,19 @@ try:
  receipt['official_proxy_denial_verified']=True
  receipt['mirror_probe']=True
  vm.keys('ctrl-alt-f1')
- try:vm.wait('gui-return',r'Activities|Install NixOS|NixOS Installer|Search|Next',25)
+ try:gui=vm.wait('gui-return',r'Activities|Install NixOS|NixOS Installer|Search|Next|Welcome to the NixOS installer',25)
  except RuntimeError:
-  vm.keys('ctrl-alt-f2');vm.wait('gui-return',r'Activities|Install NixOS|NixOS Installer|Search|Next',60)
- vm.keys('alt-f2');vm.text('env https_proxy='+proxyurl+' http_proxy='+proxyurl+' calamares');vm.keys('ret')
- rows=vm.wait('welcome',r'Welcome|Welcome to',220);vm.next(rows)
- rows=vm.wait('locale',r'Region|Zone|Location',120);vm.next(rows)
- rows=vm.wait('keyboard',r'Keyboard|Layout',120);vm.next(rows)
+  vm.keys('ctrl-alt-f2');gui=vm.wait('gui-return',r'Activities|Install NixOS|NixOS Installer|Search|Next|Welcome to the NixOS installer',60)
+ # The live ISO ordinarily autostarts Calamares. Do not open a competing instance
+ # after the switch back from the test TTY; two instances can lock the test disk.
+ if any(re.search(r'Welcome to the NixOS installer|NixOS Installer|^Next$',r[0],re.I) for r in gui):
+  print('Reusing existing installer window',flush=True)
+ else:
+  vm.keys('alt-f2');vm.text('env https_proxy='+proxyurl+' http_proxy='+proxyurl+' calamares');vm.keys('ret')
+  print('Opened installer once from desktop',flush=True)
+ rows=vm.wait('welcome',r'Welcome to the NixOS installer',220);vm.next(rows)
+ rows=vm.wait('locale',r'Region:|Zone:|system language will be set',120);vm.next(rows)
+ rows=vm.wait('keyboard',r'Keyboard model:|Generic 105-key PC',120);vm.next(rows)
  rows=vm.wait('users',r'What is your name|Full name|Username|What name',120)
  # NixOS 26.11 Calamares actual Users screen has no hostname field here.
  # Anchor each field to the observed label, not Tab order, which includes checkboxes.
@@ -161,11 +170,11 @@ try:
  assert not any(re.search(r'passwords do not match|password is too short',r[0],re.I) for r in rows),rows
  vm.next(rows)
  rows=vm.wait('desktop',r'GNOME|Plasma|No desktop',100);vm.click_text(rows,r'\bPlasma\b');vm.next(rows)
- rows=vm.wait('unfree',r'Unfree|Proprietary|Non-free',100);vm.next(rows)
+ rows=vm.wait('unfree',r'Allow unfree software',100);vm.next(rows)
  rows=vm.wait('partition',r'Erase disk|Manual partition',150)
  # Only this brand-new QCOW2 is attached to this isolated VM; no host disk access.
  vm.click_text(rows,r'Erase disk');rows=vm.wait('partition-selected',r'Erase disk|Next',30);vm.next(rows)
- rows=vm.wait('summary',r'Summary|Install|Erase disk',100);vm.click_text(rows,r'\bInstall\b',True)
+ rows=vm.wait('summary',r'Erase disk /dev/vda|Creating new GPT',100);vm.click_text(rows,r'\bInstall\b',True)
  # Match the modal control exactly; the underlying Summary also has an Install button.
  rows=vm.wait('confirm-explicit-erase',r'^Install Now$',45)
  assert any(re.search(r'Continue with Installation|make changes to your disk',r[0],re.I) for r in rows),rows
